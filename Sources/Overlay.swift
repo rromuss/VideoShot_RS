@@ -1,0 +1,188 @@
+import AppKit
+
+enum OverlayMode {
+    case screenshot
+    case video
+
+    var title: String {
+        switch self {
+        case .screenshot: return "Выберите область"
+        case .video: return "Выберите область · видео"
+        }
+    }
+
+    var color: NSColor {
+        switch self {
+        case .screenshot: return .white
+        case .video: return .systemRed
+        }
+    }
+}
+
+/// Never takes focus, so the app being captured stays active.
+private final class PassivePanel: NSPanel {
+    init(frame: NSRect, level: NSWindow.Level) {
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        self.level = level
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        setFrame(frame, display: false)
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// The selection overlay: one transparent panel per display.
+@MainActor
+final class SelectionOverlay {
+    /// The second argument is the selected rectangle in global AppKit coordinates.
+    var onSelect: ((CaptureArea, NSRect) -> Void)?
+    var onCancel: (() -> Void)?
+
+    private var panels: [NSPanel] = []
+
+    var mode: OverlayMode = .screenshot {
+        didSet { panels.forEach { ($0.contentView as? SelectionView)?.mode = mode } }
+    }
+
+    func show() {
+        for screen in NSScreen.screens {
+            guard let displayID = screen.displayID else { continue }
+            let panel = PassivePanel(frame: screen.frame, level: .screenSaver)
+            let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            view.mode = mode
+            view.onCancel = { [weak self] in self?.onCancel?() }
+            view.onSelect = { [weak self] rect in
+                let global = NSRect(x: screen.frame.minX + rect.minX, y: screen.frame.maxY - rect.maxY,
+                                    width: rect.width, height: rect.height)
+                self?.onSelect?(CaptureArea(displayID: displayID, rect: rect), global)
+            }
+            panel.contentView = view
+            panel.orderFrontRegardless()
+            panels.append(panel)
+        }
+        NSCursor.crosshair.set()
+    }
+
+    func close() {
+        panels.forEach { $0.orderOut(nil) }
+        panels.removeAll()
+        NSCursor.arrow.set()
+    }
+}
+
+private final class SelectionView: NSView {
+    var onSelect: ((NSRect) -> Void)?
+    var onCancel: (() -> Void)?
+    var mode: OverlayMode = .screenshot { didSet { needsDisplay = true } }
+
+    private var start: NSPoint?
+    private var selection: NSRect?
+
+    /// Matches ScreenCaptureKit coordinates: origin at the top left.
+    override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .cursorUpdate],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
+    override func mouseMoved(with event: NSEvent) { NSCursor.crosshair.set() }
+
+    override func mouseDown(with event: NSEvent) {
+        start = convert(event.locationInWindow, from: nil)
+        selection = nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        selection = NSRect(x: min(start.x, point.x), y: min(start.y, point.y),
+                           width: abs(point.x - start.x), height: abs(point.y - start.y))
+            .intersection(bounds)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard start != nil else { return }
+        start = nil
+        // A click without dragging cancels, like the macOS screenshot does.
+        if let rect = selection?.integral.intersection(bounds), rect.width >= 5, rect.height >= 5 {
+            onSelect?(rect)
+        } else {
+            onCancel?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onCancel?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.25).setFill()
+        bounds.fill()
+
+        if let selection {
+            // Not fully transparent: a clear pixel would let the mouse events through.
+            NSColor.black.withAlphaComponent(0.01).setFill()
+            selection.fill(using: .copy)
+            mode.color.setStroke()
+            let border = NSBezierPath(rect: selection.insetBy(dx: -0.5, dy: -0.5))
+            border.lineWidth = 1
+            border.stroke()
+        } else {
+            drawTitle()
+        }
+    }
+
+    private func drawTitle() {
+        let text = NSAttributedString(string: mode.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 22, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ])
+        let size = text.size()
+        let box = NSRect(x: bounds.midX - size.width / 2 - 20, y: bounds.midY - size.height / 2 - 12,
+                         width: size.width + 40, height: size.height + 24)
+        let background: NSColor = mode == .video ? .systemRed : .black
+        background.withAlphaComponent(0.75).setFill()
+        NSBezierPath(roundedRect: box, xRadius: 12, yRadius: 12).fill()
+        text.draw(at: NSPoint(x: box.minX + 20, y: box.minY + 12))
+    }
+}
+
+/// The border around the area being recorded. Clicks pass through it.
+@MainActor
+final class RecordingFrame {
+    private static let thickness: CGFloat = 3
+    private let panel: NSPanel
+
+    /// `rect` is in global AppKit coordinates.
+    init(around rect: NSRect) {
+        let frame = rect.insetBy(dx: -Self.thickness, dy: -Self.thickness)
+        panel = PassivePanel(frame: frame, level: .screenSaver)
+        panel.ignoresMouseEvents = true
+        let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        view.wantsLayer = true
+        view.layer?.borderWidth = Self.thickness
+        view.layer?.borderColor = NSColor.systemRed.cgColor
+        panel.contentView = view
+    }
+
+    func show() { panel.orderFrontRegardless() }
+    func close() { panel.orderOut(nil) }
+}
+
+private extension NSScreen {
+    var displayID: CGDirectDisplayID? {
+        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+}
