@@ -17,11 +17,11 @@
 
 ## English
 
-A small menu bar app. Press the key, drag over an area, paste the result into a chat with Cmd+V. No windows, no settings, no cloud.
+A small menu bar app. Press the key, drag over an area, paste the result into a chat with Cmd+V. No windows, no cloud, one setting: the key.
 
 ### What it does
 
-| Key (F13)                                 | Result                                                                    |
+| Key (F13 by default)                      | Result                                                                    |
 | ----------------------------------------- | ------------------------------------------------------------------------- |
 | **Press once**, select an area            | Screenshot in the clipboard                                               |
 | **Press twice**, select an area           | Video without sound. A click outside the frame stops it                   |
@@ -43,12 +43,13 @@ Requires macOS 15 or later on Apple Silicon. Developed and used on macOS 27. The
 
 ### The key
 
-VideoShot listens to **F13**. If your keyboard has no such key, assign F13 to any other one:
+The default is **F13**. Choose any key from F1 to F20 in the menu bar icon: **Клавиша** (Key). The choice is saved.
 
-- **Logitech:** in Logi Options+, assign the F13 keystroke to the key.
-- **Any keyboard:** in [Karabiner-Elements](https://karabiner-elements.pqrs.org), map the key to `f13`.
+- Keys marked **занята macOS** (used by macOS) belong to a system shortcut. To free one, turn the shortcut off in System Settings → Keyboard → Keyboard Shortcuts.
+- On Mac keyboards F1–F12 control brightness, sound and so on. Press them together with Fn, or turn on the standard function keys in the keyboard settings.
+- To use a key outside F1–F20, map it to F13 in Logi Options+ (Logitech) or [Karabiner-Elements](https://karabiner-elements.pqrs.org) (any keyboard).
 
-If F13 is already used in System Settings → Keyboard → Keyboard Shortcuts, turn that shortcut off. The voice mode needs a key that stays pressed while you hold it.
+The voice mode needs a key that stays pressed while you hold it.
 
 ### Good to know
 
@@ -78,7 +79,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
 
 | File                    | Contents                                                                      |
 | ----------------------- | ----------------------------------------------------------------------------- |
-| `Sources/main.swift`    | The key, switching between modes, menu bar icon, start at login               |
+| `Sources/main.swift`    | The key and its choice, switching between modes, menu bar icon, start at login               |
 | `Sources/Overlay.swift` | Area selection on every display and the recording frame                       |
 | `Sources/Capture.swift` | ScreenCaptureKit screenshots and video, microphone choice, deleting old files |
 
@@ -96,11 +97,11 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 
 ## Русский
 
-Маленькое приложение в строке меню. Нажал кнопку, выделил область, вставил результат в чат через Cmd+V. Без окон, настроек и облака.
+Маленькое приложение в строке меню. Нажал кнопку, выделил область, вставил результат в чат через Cmd+V. Без окон и облака, настройка одна: клавиша.
 
 ### Что умеет
 
-| Кнопка (F13)                           | Результат                                                                         |
+| Клавиша (по умолчанию F13)             | Результат                                                                         |
 | -------------------------------------- | --------------------------------------------------------------------------------- |
 | **Нажать один раз**, выделить область  | Скриншот в буфере обмена                                                          |
 | **Нажать два раза**, выделить область  | Видео без звука. Останавливается кликом вне рамки                                 |
@@ -120,14 +121,15 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 
 Нужна macOS 15 или новее на Apple Silicon. Разработано и используется на macOS 27. Приложение само добавляется в автозапуск.
 
-### Кнопка
+### Клавиша
 
-VideoShot слушает **F13**. Если такой клавиши на клавиатуре нет, назначь F13 на любую другую:
+По умолчанию это **F13**. Любую другую от F1 до F20 можно выбрать через иконку в строке меню: **Клавиша**. Выбор сохраняется.
 
-- **Logitech:** в Logi Options+ назначь на клавишу нажатие F13.
-- **Любая клавиатура:** в [Karabiner-Elements](https://karabiner-elements.pqrs.org) переназначь клавишу на `f13`.
+- Клавиши с пометкой **занята macOS** заняты системным сочетанием. Чтобы освободить такую клавишу, отключи сочетание в Системных настройках → Клавиатура → Сочетания клавиш.
+- На клавиатурах Mac клавиши F1–F12 управляют яркостью, звуком и так далее. Нажимай их вместе с Fn или включи в настройках клавиатуры стандартные функциональные клавиши.
+- Чтобы использовать клавишу не из F1–F20, переназначь её на F13 в Logi Options+ (Logitech) или [Karabiner-Elements](https://karabiner-elements.pqrs.org) (любая клавиатура).
 
-Если F13 уже занята в Системных настройках → Клавиатура → Сочетания клавиш, отключи там это сочетание. Для записи с голосом клавиша должна оставаться нажатой, пока её держишь.
+Для записи с голосом клавиша должна оставаться нажатой, пока её держишь.
 
 ### Полезно знать
 
@@ -157,7 +159,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
 
 | Файл                    | Что внутри                                                                        |
 | ----------------------- | --------------------------------------------------------------------------------- |
-| `Sources/main.swift`    | Кнопка, переключение режимов, иконка в строке меню, автозапуск                    |
+| `Sources/main.swift`    | Клавиша и её выбор, переключение режимов, иконка в строке меню, автозапуск                    |
 | `Sources/Overlay.swift` | Выделение области на всех мониторах и рамка записи                                |
 | `Sources/Capture.swift` | Скриншоты и видео через ScreenCaptureKit, выбор микрофона, удаление старых файлов |
 

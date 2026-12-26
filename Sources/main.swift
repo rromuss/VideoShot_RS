@@ -61,8 +61,45 @@ final class HotKey {
     }
 }
 
+/// The function key that controls VideoShot, chosen in the menu bar menu.
+enum TriggerKey {
+    static let all: [(name: String, code: Int)] = [
+        ("F1", kVK_F1), ("F2", kVK_F2), ("F3", kVK_F3), ("F4", kVK_F4), ("F5", kVK_F5),
+        ("F6", kVK_F6), ("F7", kVK_F7), ("F8", kVK_F8), ("F9", kVK_F9), ("F10", kVK_F10),
+        ("F11", kVK_F11), ("F12", kVK_F12), ("F13", kVK_F13), ("F14", kVK_F14), ("F15", kVK_F15),
+        ("F16", kVK_F16), ("F17", kVK_F17), ("F18", kVK_F18), ("F19", kVK_F19), ("F20", kVK_F20),
+    ]
+    private static let defaultsKey = "triggerKeyCode"
+
+    static var saved: Int {
+        get {
+            guard let code = UserDefaults.standard.object(forKey: defaultsKey) as? Int,
+                  all.contains(where: { $0.code == code }) else { return kVK_F13 }
+            return code
+        }
+        set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
+    }
+
+    static func name(_ code: Int) -> String { all.first { $0.code == code }?.name ?? "\(code)" }
+
+    /// Keys taken by enabled macOS shortcuts without modifiers: macOS handles those itself.
+    static func usedBySystem() -> Set<Int> {
+        var list: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&list) == noErr,
+              let hotKeys = list?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        let modifierMask = cmdKey | shiftKey | optionKey | controlKey
+        return Set(hotKeys.compactMap { hotKey in
+            guard hotKey[kHISymbolicHotKeyEnabled as String] as? Bool == true,
+                  let code = hotKey[kHISymbolicHotKeyCode as String] as? Int,
+                  let modifiers = hotKey[kHISymbolicHotKeyModifiers as String] as? Int,
+                  modifiers & modifierMask == 0 else { return nil }
+            return code
+        })
+    }
+}
+
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum State {
         case idle
         case selecting
@@ -75,7 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stopRequested = false
 
     private var statusItem: NSStatusItem!
-    private var printScreenKey: HotKey?
+    private let keyMenu = NSMenu()
+    private var triggerKey: HotKey?
     private var escapeKey: HotKey?
     private var overlay: SelectionOverlay?
     private var frame: RecordingFrame?
@@ -86,15 +124,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
+        let keyItem = NSMenuItem(title: "Клавиша", action: nil, keyEquivalent: "")
+        keyMenu.delegate = self
+        keyMenu.autoenablesItems = false
+        keyItem.submenu = keyMenu
+        menu.addItem(keyItem)
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
         statusItem.menu = menu
         updateIcon()
 
-        // Karabiner turns Print Screen into F13.
-        printScreenKey = HotKey(keyCode: kVK_F13,
-                                onPress: { [weak self] in self?.keyPressed() },
-                                onRelease: { [weak self] in self?.keyReleased() })
-        if printScreenKey == nil { showError("Клавиша F13 занята другим приложением") }
+        let keyCode = TriggerKey.saved
+        if !registerTrigger(keyCode) { showError("Клавиша \(TriggerKey.name(keyCode)) занята другим приложением") }
 
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
 
@@ -107,6 +148,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         log.notice("Started")
+    }
+
+    // MARK: Key choice
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === keyMenu else { return }
+        var idle = false
+        if case .idle = state { idle = true }
+        let current = TriggerKey.saved
+        let used = TriggerKey.usedBySystem()
+        menu.removeAllItems()
+        for key in TriggerKey.all {
+            let taken = used.contains(key.code)
+            let item = NSMenuItem(title: taken ? "\(key.name) · занята macOS" : key.name,
+                                  action: #selector(chooseKey(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = key.code
+            item.state = key.code == current ? .on : .off
+            item.isEnabled = idle && !taken
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func chooseKey(_ sender: NSMenuItem) {
+        guard case .idle = state else { return }
+        let previous = TriggerKey.saved
+        if registerTrigger(sender.tag) {
+            TriggerKey.saved = sender.tag
+            log.notice("Key changed to \(TriggerKey.name(sender.tag), privacy: .public)")
+        } else {
+            _ = registerTrigger(previous)
+            showError("Клавиша \(TriggerKey.name(sender.tag)) занята другим приложением")
+        }
+    }
+
+    private func registerTrigger(_ keyCode: Int) -> Bool {
+        triggerKey?.unregister()
+        keyHeld = false
+        triggerKey = HotKey(keyCode: keyCode,
+                            onPress: { [weak self] in self?.keyPressed() },
+                            onRelease: { [weak self] in self?.keyReleased() })
+        return triggerKey != nil
     }
 
     // MARK: Key
