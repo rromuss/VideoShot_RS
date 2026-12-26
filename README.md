@@ -54,7 +54,7 @@ The voice mode needs a key that stays pressed while you hold it.
 ### Good to know
 
 - Computer sound is not recorded, and neither are external or Bluetooth microphones.
-- Video is H.264 at up to 60 frames per second. macOS chooses the bitrate, and files can be large: a 22-second test recording took 109 MB.
+- Video is H.264 at up to 60 frames per second, compressed while recording. The bitrate depends on the size of the area, 2 to 10 Mbit/s: up to about 45 MB per minute for an area of 2700×1700 pixels, less when little moves on the screen.
 - Videos are kept in `~/Library/Caches/VideoShot/`. To keep one, copy it elsewhere within 24 hours.
 - VideoShot makes no network connections.
 
@@ -134,7 +134,7 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 ### Полезно знать
 
 - Звук компьютера не записывается, внешние и Bluetooth-микрофоны тоже.
-- Видео пишется в H.264, до 60 кадров в секунду. Битрейт выбирает macOS, и файлы бывают большими: тестовая запись на 22 секунды заняла 109 МБ.
+- Видео пишется в H.264, до 60 кадров в секунду, и сжимается прямо во время записи. Битрейт зависит от размера области, от 2 до 10 Мбит/с: до 45 МБ за минуту для области 2700×1700 пикселей, а если на экране мало движения, то меньше.
 - Видео лежат в `~/Library/Caches/VideoShot/`. Если запись нужна надолго, скопируй её в другое место в течение суток.
 - VideoShot не выходит в сеть.
 

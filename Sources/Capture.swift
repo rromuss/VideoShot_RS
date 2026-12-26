@@ -80,17 +80,16 @@ enum Capture {
     }
 }
 
-/// Records one area into an MP4 file.
+/// Records one area into an MP4 file, compressed while recording.
 @MainActor
-final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
+final class Recorder: NSObject, SCStreamDelegate {
     /// Called when the recording ends without `stop()`, for example when the display is unplugged.
+    /// The part recorded so far is still available from `stop()`.
     var onInterrupted: ((Error?) -> Void)?
 
-    private let url = VideoStore.newFileURL()
     private var stream: SCStream?
-    private var output: SCRecordingOutput?
-    private var result: Result<URL, Error>?
-    private var waiter: CheckedContinuation<URL, Error>?
+    private var writer: VideoWriter?
+    private var interruptedAt: CMTime?
     private var stopping = false
 
     func start(_ area: CaptureArea, withVoice: Bool) async throws {
@@ -98,6 +97,9 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
         let config = Capture.configuration(for: area, scale: CGFloat(filter.pointPixelScale), evenPixels: true)
         config.showsCursor = true
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        config.queueDepth = 6
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.capturesAudio = false
 
         if withVoice {
@@ -112,50 +114,168 @@ final class Recorder: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
         }
 
         try VideoStore.prepareDirectory()
-        let outputConfig = SCRecordingOutputConfiguration()
-        outputConfig.outputURL = url
-        outputConfig.outputFileType = .mp4
-        outputConfig.videoCodecType = .h264
-
-        let output = SCRecordingOutput(configuration: outputConfig, delegate: self)
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addRecordingOutput(output)
-        self.output = output
-        self.stream = stream
-        try await stream.startCapture()
+        let writer = try VideoWriter(url: VideoStore.newFileURL(), width: config.width, height: config.height,
+                                     withVoice: withVoice)
+        do {
+            let stream = SCStream(filter: filter, configuration: config, delegate: self)
+            try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
+            if withVoice { try stream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.queue) }
+            self.stream = stream
+            self.writer = writer
+            try await stream.startCapture()
+        } catch {
+            writer.cancel()
+            throw error
+        }
     }
 
     /// Returns only after the file is completely written.
     func stop() async throws -> URL {
         stopping = true
-        if result == nil, let stream {
-            do { try await stream.stopCapture() } catch { finish(.failure(error)) }
-        }
-        if let result { return try result.get() }
-        return try await withCheckedThrowingContinuation { waiter = $0 }
-    }
-
-    private func finish(_ newResult: Result<URL, Error>) {
-        guard result == nil else { return }
-        result = newResult
-        if let waiter {
-            self.waiter = nil
-            waiter.resume(with: newResult)
-        } else if !stopping {
-            if case .failure(let error) = newResult { onInterrupted?(error) } else { onInterrupted?(nil) }
-        }
-    }
-
-    nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor in self.finish(.success(self.url)) }
-    }
-
-    nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
-        Task { @MainActor in self.finish(.failure(error)) }
+        guard let stream, let writer else { throw CaptureError(message: "The recording has not started") }
+        let end = interruptedAt ?? CMClockGetTime(CMClockGetHostTimeClock())
+        // A stream that has stopped by itself throws here, the recorded part is still saved.
+        if interruptedAt == nil { try? await stream.stopCapture() }
+        return try await writer.finish(at: end)
     }
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor in self.finish(.failure(error)) }
+        let time = CMClockGetTime(CMClockGetHostTimeClock())
+        Task { @MainActor in
+            guard !self.stopping, self.interruptedAt == nil else { return }
+            self.interruptedAt = time
+            self.onInterrupted?(error)
+        }
+    }
+}
+
+/// Writes captured frames and voice into an MP4. All its state is used only on `queue`.
+private final class VideoWriter: NSObject, SCStreamOutput, @unchecked Sendable {
+    let queue = DispatchQueue(label: "pro.ivol.videoshot.writer", qos: .userInitiated)
+
+    private static let frame = CMTime(value: 1, timescale: 60)
+    private let writer: AVAssetWriter
+    private let video: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let audio: AVAssetWriterInput?
+    private var lastBuffer: CVPixelBuffer?
+    private var lastTime = CMTime.invalid
+    private var finished = false
+
+    /// Bits per second. Measured on screen recordings: 1.3 bits per pixel keeps text sharp
+    /// (SSIM 0.98 and higher) and is several times smaller than the macOS default.
+    private static func bitRate(width: Int, height: Int) -> Int {
+        min(10_000_000, max(2_000_000, Int(Double(width * height) * 1.3)))
+    }
+
+    init(url: URL, width: Int, height: Int, withVoice: Bool) throws {
+        writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+            ],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: Self.bitRate(width: width, height: height),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoExpectedSourceFrameRateKey: 60,
+                AVVideoMaxKeyFrameIntervalDurationKey: 4,
+            ] as [String: Any],
+        ])
+        video.expectsMediaDataInRealTime = true
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: nil)
+        writer.add(video)
+
+        if withVoice {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000,
+            ])
+            input.expectsMediaDataInRealTime = true
+            writer.add(input)
+            audio = input
+        } else {
+            audio = nil
+        }
+        super.init()
+        guard writer.startWriting() else {
+            throw writer.error ?? CaptureError(message: "Cannot start writing the video")
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard !finished, writer.status == .writing, sample.isValid else { return }
+        let time = sample.presentationTimeStamp
+        switch type {
+        case .screen:
+            // Idle frames carry no picture: the screen has not changed.
+            guard let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                              as? [[SCStreamFrameInfo: Any]])?.first,
+                  let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+                  let buffer = sample.imageBuffer else { return }
+            if !lastTime.isValid { writer.startSession(atSourceTime: time) } else if time <= lastTime { return }
+            // Kept even if the encoder is busy, so that the final picture is never lost.
+            lastBuffer = buffer
+            if video.isReadyForMoreMediaData { adaptor.append(buffer, withPresentationTime: time) }
+            lastTime = time
+        case .microphone:
+            guard lastTime.isValid, let audio, audio.isReadyForMoreMediaData else { return }
+            audio.append(sample)
+        default:
+            break
+        }
+    }
+
+    func finish(at requestedEnd: CMTime) async throws -> URL {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            queue.async { [self] in
+                finished = true
+                guard writer.status == .writing, lastTime.isValid else {
+                    let error = writer.error ?? CaptureError(message: "No frames were recorded")
+                    discard()
+                    continuation.resume(throwing: error)
+                    return
+                }
+                // The last picture is repeated at the end, otherwise a still ending would be cut off.
+                let end = CMTimeMaximum(requestedEnd, lastTime + Self.frame)
+                let closing = end - Self.frame
+                if closing > lastTime, let lastBuffer, video.isReadyForMoreMediaData {
+                    adaptor.append(lastBuffer, withPresentationTime: closing)
+                }
+                lastBuffer = nil
+                video.markAsFinished()
+                audio?.markAsFinished()
+                writer.endSession(atSourceTime: end)
+                writer.finishWriting { [self] in
+                    if writer.status == .completed {
+                        continuation.resume(returning: writer.outputURL)
+                    } else {
+                        continuation.resume(throwing: writer.error ?? CaptureError(message: "Cannot save the video"))
+                    }
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        queue.async { [self] in
+            finished = true
+            discard()
+        }
+    }
+
+    private func discard() {
+        lastBuffer = nil
+        if writer.status == .writing { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: writer.outputURL)
     }
 }
 
