@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 enum OverlayMode {
     case screenshot
@@ -19,7 +20,7 @@ enum OverlayMode {
     }
 }
 
-/// Never takes focus, so the app being captured stays active.
+/// Stays passive until the user starts editing the frozen selection.
 private final class PassivePanel: NSPanel {
     init(frame: NSRect, level: NSWindow.Level) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -34,7 +35,25 @@ private final class PassivePanel: NSPanel {
         setFrame(frame, display: false)
     }
 
-    override var canBecomeKey: Bool { false }
+    weak var editor: MarkupView?
+    override var canBecomeKey: Bool { editor != nil }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let editor, event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+           event.keyCode == kVK_ANSI_Z {
+            editor.undoMark()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if let editor, event.type == .keyDown {
+            if event.keyCode == kVK_Escape { editor.cancel(); return }
+            if event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+               event.keyCode == kVK_ANSI_Z { editor.undoMark(); return }
+        }
+        super.sendEvent(event)
+    }
     override var canBecomeMain: Bool { false }
 }
 
@@ -47,7 +66,7 @@ final class SelectionOverlay {
 
     private struct Display {
         let id: CGDirectDisplayID
-        let panel: NSPanel
+        let panel: PassivePanel
         let still: StillView
         let selection: SelectionView
     }
@@ -100,6 +119,50 @@ final class SelectionOverlay {
             display.panel.ignoresMouseEvents = false
         }
         NSCursor.crosshair.set()
+    }
+
+    func copyMarkup() {
+        for display in displays {
+            if let editor = display.panel.editor {
+                editor.copyMarkup()
+                return
+            }
+        }
+    }
+
+    func undoMark() { displays.forEach { $0.panel.editor?.undoMark() } }
+
+    func edit(_ area: CaptureArea, picture: FrozenDisplay, copy: @escaping (Markup) -> Void) throws {
+        let rect = area.rect
+        let scale = picture.scale
+        let pixels = CGRect(x: rect.minX * scale, y: rect.minY * scale,
+                            width: rect.width * scale, height: rect.height * scale)
+        guard let display = displays.first(where: { $0.id == area.displayID }),
+              let crop = picture.image.cropping(to: pixels),
+              let container = display.panel.contentView else {
+            throw CaptureError(message: "Область снимка недоступна")
+        }
+        for item in displays {
+            item.selection.isHidden = true
+            if item.id != area.displayID {
+                item.panel.contentView?.layer?.backgroundColor = NSColor.black.cgColor
+                item.still.alphaValue = 0.55
+            }
+        }
+        var safe = container.bounds
+        if let screen = display.panel.screen {
+            let visible = screen.visibleFrame
+            safe = CGRect(x: visible.minX - screen.frame.minX, y: screen.frame.maxY - visible.maxY,
+                          width: visible.width, height: visible.height)
+        }
+        let editor = MarkupView(frame: container.bounds, rect: rect, image: crop, safe: safe)
+        editor.onCopy = copy
+        editor.onCancel = onCancel
+        container.addSubview(editor)
+        display.panel.editor = editor
+        display.panel.makeKey()
+        display.panel.makeFirstResponder(editor)
+        NSCursor.arrow.set()
     }
 
     func close() {

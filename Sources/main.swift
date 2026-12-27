@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import os
 import ServiceManagement
 
-let log = Logger(subsystem: "pro.ivol.videoshot", category: "app")
+let log = Logger(subsystem: "io.github.rromuss.videoshot-rs", category: "app")
 
 /// System-wide hotkey with press and release events. Needs no extra permissions.
 @MainActor
@@ -18,14 +18,14 @@ final class HotKey {
     private let onPress: () -> Void
     private let onRelease: () -> Void
 
-    init?(keyCode: Int, onPress: @escaping () -> Void, onRelease: @escaping () -> Void = {}) {
+    init?(keyCode: Int, modifiers: Int = 0, onPress: @escaping () -> Void, onRelease: @escaping () -> Void = {}) {
         self.onPress = onPress
         self.onRelease = onRelease
         id = Self.nextID
         Self.nextID += 1
         Self.installHandler()
-        let status = RegisterEventHotKey(UInt32(keyCode), 0, EventHotKeyID(signature: Self.signature, id: id),
-                                         GetEventDispatcherTarget(), 0, &ref)
+        let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), EventHotKeyID(signature: Self.signature, id: id),
+                                         GetEventDispatcherTarget(), UInt32(kEventHotKeyExclusive), &ref)
         guard status == noErr else {
             log.error("Cannot register key \(keyCode), status \(status)")
             return nil
@@ -61,58 +61,23 @@ final class HotKey {
     }
 }
 
-/// The function key that controls VideoShot, chosen in the menu bar menu.
-enum TriggerKey {
-    static let all: [(name: String, code: Int)] = [
-        ("F1", kVK_F1), ("F2", kVK_F2), ("F3", kVK_F3), ("F4", kVK_F4), ("F5", kVK_F5),
-        ("F6", kVK_F6), ("F7", kVK_F7), ("F8", kVK_F8), ("F9", kVK_F9), ("F10", kVK_F10),
-        ("F11", kVK_F11), ("F12", kVK_F12), ("F13", kVK_F13), ("F14", kVK_F14), ("F15", kVK_F15),
-        ("F16", kVK_F16), ("F17", kVK_F17), ("F18", kVK_F18), ("F19", kVK_F19), ("F20", kVK_F20),
-    ]
-    private static let defaultsKey = "triggerKeyCode"
-
-    static var saved: Int {
-        get {
-            guard let code = UserDefaults.standard.object(forKey: defaultsKey) as? Int,
-                  all.contains(where: { $0.code == code }) else { return kVK_F13 }
-            return code
-        }
-        set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
-    }
-
-    static func name(_ code: Int) -> String { all.first { $0.code == code }?.name ?? "\(code)" }
-
-    /// Keys taken by enabled macOS shortcuts without modifiers: macOS handles those itself.
-    static func usedBySystem() -> Set<Int> {
-        var list: Unmanaged<CFArray>?
-        guard CopySymbolicHotKeys(&list) == noErr,
-              let hotKeys = list?.takeRetainedValue() as? [[String: Any]] else { return [] }
-        let modifierMask = cmdKey | shiftKey | optionKey | controlKey
-        return Set(hotKeys.compactMap { hotKey in
-            guard hotKey[kHISymbolicHotKeyEnabled as String] as? Bool == true,
-                  let code = hotKey[kHISymbolicHotKeyCode as String] as? Int,
-                  let modifiers = hotKey[kHISymbolicHotKeyModifiers as String] as? Int,
-                  modifiers & modifierMask == 0 else { return nil }
-            return code
-        })
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum State {
-        case idle
-        case selecting
-        case recording(voice: Bool)
-        case finishing
-    }
-
-    private var state: State = .idle { didSet { updateIcon() } }
-    private var keyHeld = false
+    private var state: CaptureState = .idle { didSet { updateIcon() } }
+    private var trigger = Trigger()
+    private var markupTrigger = Trigger()
     private var stopRequested = false
 
     private var statusItem: NSStatusItem!
-    private let keyMenu = NSMenu()
+    private let storage = Storage()
+    private var output: Output?
+    private var shortcut = Shortcut.initial
+    private var markupShortcut = Shortcut.markup
+    private var markupKey: HotKey?
+    private var wantsMarkup = false
+    private var configuring = false
+    private var recordExisting: ((Shortcut) -> Void)?
+    private var cleanupFailed = false
     private var triggerKey: HotKey?
     private var escapeKey: HotKey?
     private var overlay: SelectionOverlay?
@@ -122,107 +87,185 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recorder: Recorder?
     private var mouseMonitors: [Any] = []
     private var cleanupTimer: Timer?
-    private lazy var updater = Updater(isBusy: { [weak self] in self?.isBusy ?? false })
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
-        let keyItem = NSMenuItem(title: "Клавиша", action: nil, keyEquivalent: "")
-        keyMenu.delegate = self
-        keyMenu.autoenablesItems = false
-        keyItem.submenu = keyMenu
-        menu.addItem(keyItem)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        menu.delegate = self
+        menu.autoenablesItems = false
         statusItem.menu = menu
         updateIcon()
-
-        let keyCode = TriggerKey.saved
-        if !registerTrigger(keyCode) { showError("Клавиша \(TriggerKey.name(keyCode)) занята другим приложением") }
+        if let data = UserDefaults.standard.data(forKey: "shortcut"),
+           let saved = try? JSONDecoder().decode(Shortcut.self, from: data), saved.valid {
+            shortcut = saved
+        }
+        register(shortcut, markup: false)
+        if let data = UserDefaults.standard.data(forKey: "markupShortcut"),
+           let saved = try? JSONDecoder().decode(Shortcut.self, from: data), saved.valid {
+            markupShortcut = saved
+        }
+        register(markupShortcut, markup: true)
+        clean()
+        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clean() }
+        }
 
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
 
-        VideoStore.deleteExpired()
-        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in VideoStore.deleteExpired() }
-
         if Bundle.main.bundlePath.hasPrefix("/Applications/"), SMAppService.mainApp.status != .enabled {
             do { try SMAppService.mainApp.register() } catch {
-                log.error("Cannot enable start at login: \(error.localizedDescription, privacy: .public)")
+                log.error("Cannot enable start at login")
             }
         }
-        updater.start()
         log.notice("Started")
     }
 
-    private var isBusy: Bool {
-        if case .idle = state { return keyHeld }
-        return true
+    private func clean() {
+        do { cleanupFailed = try storage.clean() > 0 }
+        catch { cleanupFailed = true }
     }
 
-    // MARK: Key choice
-
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === keyMenu else { return }
-        var idle = false
-        if case .idle = state { idle = true }
-        let current = TriggerKey.saved
-        let used = TriggerKey.usedBySystem()
+        guard menu === statusItem.menu else { return }
         menu.removeAllItems()
-        for key in TriggerKey.all {
-            let taken = used.contains(key.code)
-            let item = NSMenuItem(title: taken ? "\(key.name) · занята macOS" : key.name,
-                                  action: #selector(chooseKey(_:)), keyEquivalent: "")
+        var available = false
+        if case .idle = state { available = !trigger.held && !configuring }
+        func add(_ title: String, _ action: Selector) -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
-            item.tag = key.code
-            item.state = key.code == current ? .on : .off
-            item.isEnabled = idle && !taken
-            menu.addItem(item)
+            item.isEnabled = available
+            return item
         }
+        let suffix = triggerKey == nil ? " (недоступно)" : ""
+        _ = add("Быстрый захват · \(shortcut.title)\(suffix)…", #selector(chooseKey(_:)))
+        let unavailable = markupKey == nil ? " (недоступно)" : ""
+        add("Разметка · \(markupShortcut.title)\(unavailable)…", #selector(chooseKey(_:))).tag = 1
+        let folder = add("Папка · \(storage.folder.lastPathComponent)…", #selector(chooseFolder))
+        folder.toolTip = storage.folder.path
+        let retention = add("Хранить · \(storage.hours) ч", #selector(changeHours(_:)))
+        let options = NSMenu()
+        for hours in Storage.intervals {
+            let item = options.addItem(withTitle: "\(hours) ч", action: #selector(changeHours(_:)), keyEquivalent: "")
+            item.tag = hours
+            item.target = self
+            item.state = storage.hours == hours ? .on : .off
+        }
+        retention.submenu = options
+        if cleanupFailed {
+            menu.addItem(withTitle: "Очистка неполная · повтор через час", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    }
+
+    @objc private func changeHours(_ sender: NSMenuItem) {
+        storage.hours = sender.tag
+        clean()
+    }
+
+    @objc private func chooseFolder() {
+        configuring = true
+        defer { configuring = false }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.resolvesAliases = false
+        panel.prompt = "Выбрать"
+        panel.directoryURL = storage.folder
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try storage.select(url) }
+        catch { showError("Папка недоступна для записи. Выбери обычную папку без символических ссылок.") }
     }
 
     @objc private func chooseKey(_ sender: NSMenuItem) {
-        guard case .idle = state else { return }
-        let previous = TriggerKey.saved
-        if registerTrigger(sender.tag) {
-            TriggerKey.saved = sender.tag
-            log.notice("Key changed to \(TriggerKey.name(sender.tag), privacy: .public)")
-        } else {
-            _ = registerTrigger(previous)
-            showError("Клавиша \(TriggerKey.name(sender.tag)) занята другим приложением")
+        configuring = true
+        defer { configuring = false }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Нажми новое сочетание"
+        alert.informativeText = "Используй ⌘, ⌥ или ⌃ с клавишей либо F1–F20. Esc отменяет выбор."
+        alert.addButton(withTitle: "Отмена")
+        var choice: Shortcut?
+        // Carbon consumes shortcuts that are already registered before the local monitor sees them.
+        recordExisting = { shortcut in
+            choice = shortcut
+            NSApp.stopModal()
         }
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard !event.isARepeat else { return nil }
+            if event.keyCode != kVK_Escape { choice = .from(event) }
+            NSApp.stopModal()
+            return nil
+        }
+        alert.runModal()
+        recordExisting = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        if let choice { register(choice, markup: sender.tag == 1) }
     }
 
-    private func registerTrigger(_ keyCode: Int) -> Bool {
-        triggerKey?.unregister()
-        keyHeld = false
-        triggerKey = HotKey(keyCode: keyCode,
-                            onPress: { [weak self] in self?.keyPressed() },
-                            onRelease: { [weak self] in self?.keyReleased() })
-        return triggerKey != nil
+    private func register(_ next: Shortcut, markup: Bool) {
+        var current = markup ? markupKey : triggerKey
+        if current != nil, next.matches(markup ? markupShortcut : shortcut) { return }
+        let overlaps = markup ? triggerKey != nil && next.matches(shortcut)
+                              : markupKey != nil && next.matches(markupShortcut)
+        var list: Unmanaged<CFArray>?
+        let system = CopySymbolicHotKeys(&list) == noErr ? list?.takeRetainedValue() as? [[String: Any]] : nil
+        let ok = next.install(reserved: overlaps || next.reserved(in: system ?? []), current: &current, register: {
+            HotKey(keyCode: next.code, modifiers: next.modifiers, onPress: { [weak self] in
+                guard let self else { return }
+                if let record = self.recordExisting { record(next); return }
+                if !markup, case .marking = self.state, next.code == kVK_ANSI_Z, next.modifiers == cmdKey {
+                    self.overlay?.undoMark()
+                    return
+                }
+                if markup { self.markupPressed() } else { self.keyPressed() }
+            }, onRelease: { [weak self] in
+                if markup { self?.markupTrigger.release() } else { self?.keyReleased() }
+            })
+        }, release: { $0.unregister() })
+        guard ok else {
+            let title = markup ? "Разметка" : "Быстрый захват"
+            showError("Сочетание \(next.title) занято или недоступно. Выбери другое в меню «\(title)».")
+            return
+        }
+        if markup { markupTrigger.release(); markupKey = current; markupShortcut = next }
+        else { triggerKey = current; shortcut = next }
+        UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: markup ? "markupShortcut" : "shortcut")
+    }
+
+    private func markupPressed() {
+        guard !configuring else { return }
+        switch markupTrigger.markupPress(in: state) {
+        case .begin where !trigger.held: beginSelection(markup: true)
+        case .copy: overlay?.copyMarkup()
+        default: break
+        }
     }
 
     // MARK: Key
 
     private func keyPressed() {
         log.notice("Key down")
-        guard !keyHeld else { return }
-        keyHeld = true
+        guard !wantsMarkup, !configuring, trigger.press() else { return }
         switch state {
         case .idle: beginSelection()
         case .selecting: overlay?.mode = .video
-        case .recording, .finishing: break
+        case .marking, .recording, .finishing: break
         }
     }
 
     private func keyReleased() {
         log.notice("Key up")
-        keyHeld = false
+        trigger.release()
         if case .recording(voice: true) = state { stopRecording() }
     }
 
     // MARK: Selection
 
-    private func beginSelection() {
+    private func beginSelection(markup: Bool = false) {
+        wantsMarkup = markup
         state = .selecting
         let overlay = SelectionOverlay()
         overlay.onCancel = { [weak self] in self?.cancelSelection() }
@@ -249,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func closeOverlay() {
+        wantsMarkup = false
         escapeKey?.unregister()
         escapeKey = nil
         overlay?.close()
@@ -257,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func cancelSelection() {
-        guard case .selecting = state else { return }
+        switch state { case .selecting, .marking: break; default: return }
         closeOverlay()
         state = .idle
     }
@@ -265,24 +309,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func selected(_ area: CaptureArea, _ globalRect: NSRect) {
         guard case .selecting = state, let mode = overlay?.mode else { return }
         let picture = frozen[area.displayID]
+        if wantsMarkup {
+            guard let picture, let overlay else {
+                cancelSelection()
+                showError("Снимок экрана недоступен")
+                return
+            }
+            state = .marking
+            do {
+                try overlay.edit(area, picture: picture) { [weak self] document in
+                    guard let self, case .marking = self.state else { return }
+                    self.closeOverlay()
+                    self.takeScreenshot(area, from: picture, markup: document)
+                }
+            } catch {
+                cancelSelection()
+                showError(error.localizedDescription)
+            }
+            return
+        }
         closeOverlay()
-        if mode == .video {
+        switch trigger.mode(secondPress: mode == .video) {
+        case .silent:
             startRecording(area, globalRect, voice: false)
-        } else if keyHeld {
+        case .voice:
             startRecording(area, globalRect, voice: true)
-        } else {
+        case .snapshot:
             takeScreenshot(area, from: picture)
         }
     }
 
-    private func takeScreenshot(_ area: CaptureArea, from picture: FrozenDisplay?) {
+    private func takeScreenshot(_ area: CaptureArea, from picture: FrozenDisplay?, markup: Markup? = nil) {
         state = .idle
         do {
             guard let picture else {
                 throw CaptureError(message: "Display \(area.displayID) is not available for capture")
             }
-            try Capture.screenshotToClipboard(area.rect, from: picture)
-            log.notice("Screenshot in the clipboard")
+            let image = try Capture.screenshot(area.rect, from: picture, markup: markup)
+            let copy = Result { try Capture.copyScreenshot(png: image.png, tiff: image.tiff) }
+            do { _ = try storage.savePNG(image.png) }
+            catch {
+                let status = (try? copy.get()) == nil ? "Буфер обмена недоступен." : "Снимок остался в буфере обмена."
+                throw CaptureError(message: "Не удалось сохранить PNG. " + status + " Проверь папку в меню.")
+            }
+            try copy.get()
         } catch { showError(error.localizedDescription) }
     }
 
@@ -305,7 +375,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         Task {
             do {
-                try await recorder.start(area, withVoice: voice)
+                let destination: Output
+                do { destination = try storage.begin(.mp4) }
+                catch { throw CaptureError(message: "Не удалось создать видео. Проверь папку в меню.") }
+                self.output = destination
+                try await recorder.start(area, withVoice: voice, output: destination)
                 log.notice("Recording started, voice: \(voice)")
                 self.recorder = recorder
                 // The key or the mouse may have asked to stop while the capture was starting.
@@ -327,9 +401,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state = .finishing
         Task {
             do {
-                let url = try await recorder.stop()
+                _ = try await recorder.stop()
+                guard let output else { throw POSIXError(.EINVAL) }
+                let url = try storage.finish(output)
                 try VideoStore.copyToClipboard(url)
-                log.notice("Video in the clipboard: \(url.path, privacy: .public)")
+                log.notice("Video in the clipboard")
                 endRecording()
             } catch {
                 endRecording()
@@ -343,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mouseMonitors.removeAll()
         frame?.close()
         frame = nil
+        output = nil
         recorder = nil
         state = .idle
     }
@@ -366,14 +443,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateIcon() {
         var symbol = "camera.viewfinder"
         if case .recording = state { symbol = "record.circle.fill" }
-        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "VideoShot")
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "VideoShot_RS")
     }
 
     private func showError(_ message: String) {
-        log.error("\(message, privacy: .public)")
+        log.error("\(message, privacy: .private)")
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "VideoShot"
+        alert.messageText = "VideoShot_RS"
         alert.informativeText = message
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()

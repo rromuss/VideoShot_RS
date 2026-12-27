@@ -84,22 +84,27 @@ enum Capture {
         return frozen
     }
 
-    static func screenshotToClipboard(_ rect: CGRect, from frozen: FrozenDisplay) throws {
+    static func screenshot(_ rect: CGRect, from frozen: FrozenDisplay, markup: Markup? = nil) throws -> (png: Data, tiff: Data?) {
         let scale = frozen.scale
         let pixels = CGRect(x: rect.minX * scale, y: rect.minY * scale,
                             width: rect.width * scale, height: rect.height * scale)
-        guard let image = frozen.image.cropping(to: pixels) else {
+        guard let crop = frozen.image.cropping(to: pixels) else {
             throw CaptureError(message: "Cannot crop the screenshot")
         }
+        let image = try markup?.rendered(crop, scale: scale) ?? crop
         let bitmap = NSBitmapImageRep(cgImage: image)
         bitmap.size = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
             throw CaptureError(message: "Cannot encode the screenshot as PNG")
         }
 
+        return (png, bitmap.tiffRepresentation)
+    }
+
+    static func copyScreenshot(png: Data, tiff: Data?) throws {
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
-        if let tiff = bitmap.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        if let tiff { item.setData(tiff, forType: .tiff) }
         NSPasteboard.general.clearContents()
         guard NSPasteboard.general.writeObjects([item]) else {
             throw CaptureError(message: "Cannot write the screenshot to the clipboard")
@@ -126,7 +131,7 @@ final class Recorder: NSObject, SCStreamDelegate {
     private var interruptedAt: CMTime?
     private var stopping = false
 
-    func start(_ area: CaptureArea, withVoice: Bool) async throws {
+    func start(_ area: CaptureArea, withVoice: Bool, output: Output) async throws {
         let filter = try await Capture.filter(for: area.displayID)
         let config = Capture.configuration(for: area, scale: CGFloat(filter.pointPixelScale), evenPixels: true)
         config.showsCursor = true
@@ -147,10 +152,10 @@ final class Recorder: NSObject, SCStreamDelegate {
             config.microphoneCaptureDeviceID = microphone.uniqueID
         }
 
-        try VideoStore.prepareDirectory()
-        let writer = try VideoWriter(url: VideoStore.newFileURL(), width: config.width, height: config.height,
+        let writer = try VideoWriter(url: output.url, width: config.width, height: config.height,
                                      withVoice: withVoice)
         do {
+            try output.pin()
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
             try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.queue)
             if withVoice { try stream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.queue) }
@@ -185,7 +190,7 @@ final class Recorder: NSObject, SCStreamDelegate {
 
 /// Writes captured frames and voice into an MP4. All its state is used only on `queue`.
 private final class VideoWriter: NSObject, SCStreamOutput, @unchecked Sendable {
-    let queue = DispatchQueue(label: "pro.ivol.videoshot.writer", qos: .userInitiated)
+    let queue = DispatchQueue(label: "io.github.rromuss.videoshot-rs.writer", qos: .userInitiated)
 
     private static let frame = CMTime(value: 1, timescale: 60)
     private let writer: AVAssetWriter
@@ -309,46 +314,14 @@ private final class VideoWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private func discard() {
         lastBuffer = nil
         if writer.status == .writing { writer.cancelWriting() }
-        try? FileManager.default.removeItem(at: writer.outputURL)
     }
 }
 
-/// Temporary storage: videos are deleted 24 hours after recording.
 enum VideoStore {
-    private static let prefix = "VideoShot-"
-    private static let lifetime: TimeInterval = 24 * 60 * 60
-
-    static let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("VideoShot", isDirectory: true)
-
-    static func prepareDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    }
-
-    static func newFileURL() -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS"
-        return directory.appendingPathComponent("\(prefix)\(formatter.string(from: Date())).mp4")
-    }
-
     static func copyToClipboard(_ url: URL) throws {
         NSPasteboard.general.clearContents()
         guard NSPasteboard.general.writeObjects([url as NSURL]) else {
             throw CaptureError(message: "Cannot write the video to the clipboard")
-        }
-    }
-
-    /// Touches only files created by VideoShot.
-    static func deleteExpired() {
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for file in files where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "mp4" {
-            guard let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                  Date().timeIntervalSince(date) > lifetime else { continue }
-            do { try FileManager.default.removeItem(at: file) } catch {
-                NSLog("VideoShot: cannot delete %@: %@", file.path, error.localizedDescription)
-            }
         }
     }
 }
