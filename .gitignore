@@ -7,3 +7,14 @@ dist/
 # Local working notes
 AI_INSTRUCTIONS.md
 CURRENT_TASK.md
+/memory/
+/workspace/
+/tasks/
+/PLANS.md
+/spornoe.md
+/docs/otlozhennye-resheniya.md
+/.codex/config.toml
+
+# Local Apple reference copies
+/docs/foundation/file-resource-identifier.md
+/docs/foundation/remove-item.md
