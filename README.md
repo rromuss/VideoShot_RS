@@ -27,6 +27,7 @@ A small menu bar app. Press the key, drag over an area, paste the result into a 
 | **Press twice**, select an area           | Video without sound. A click outside the frame stops it                   |
 | **Hold**, select an area and keep holding | Video with your voice from the Mac's built-in microphone. Release to stop |
 
+- **Catches popups.** The screen freezes when you press the key, and the screenshot is cut from that picture. A popup that disappears while you select the area is still captured. Video is always recorded live.
 - **Ready to paste.** A screenshot goes to the clipboard as an image, a video as an MP4 file.
 - **Cleans up after itself.** Videos are deleted 24 hours after recording.
 - **Not darkened by MonitorControl.** When [MonitorControl](https://github.com/MonitorControl/MonitorControl) dims a display with an overlay window, ordinary screenshots come out dark. VideoShot leaves that window out of the picture.
@@ -107,6 +108,7 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 | **Нажать два раза**, выделить область  | Видео без звука. Останавливается кликом вне рамки                                 |
 | **Зажать**, выделить область и держать | Видео с голосом со встроенного микрофона Mac. Отпустил кнопку, запись закончилась |
 
+- **Успевает снять всплывающие окна.** При нажатии экран замирает, и скриншот вырезается из этой картинки. Окошко останется в кадре, даже если исчезнет, пока ты выделяешь область. Видео всегда пишется с живого экрана.
 - **Сразу можно вставлять.** Скриншот попадает в буфер как картинка, видео как файл MP4.
 - **Убирает за собой.** Видео удаляются через 24 часа после записи.
 - **MonitorControl не затемняет снимки.** Когда [MonitorControl](https://github.com/MonitorControl/MonitorControl) убавляет яркость окном поверх экрана, обычные скриншоты получаются тёмными. VideoShot не берёт это окно в кадр.

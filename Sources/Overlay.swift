@@ -45,17 +45,40 @@ final class SelectionOverlay {
     var onSelect: ((CaptureArea, NSRect) -> Void)?
     var onCancel: (() -> Void)?
 
-    private var panels: [NSPanel] = []
-
-    var mode: OverlayMode = .screenshot {
-        didSet { panels.forEach { ($0.contentView as? SelectionView)?.mode = mode } }
+    private struct Display {
+        let id: CGDirectDisplayID
+        let panel: NSPanel
+        let still: StillView
+        let selection: SelectionView
     }
 
+    private var displays: [Display] = []
+
+    /// Video is recorded live, so the frozen picture is shown only for a screenshot.
+    var mode: OverlayMode = .screenshot {
+        didSet {
+            for display in displays {
+                display.still.isHidden = mode == .video
+                display.selection.mode = mode
+            }
+        }
+    }
+
+    /// Until `freeze` is called the mouse goes to the apps below, so that hover popups stay open.
     func show() {
         for screen in NSScreen.screens {
             guard let displayID = screen.displayID else { continue }
             let panel = PassivePanel(frame: screen.frame, level: .screenSaver)
-            let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            panel.ignoresMouseEvents = true
+            let bounds = NSRect(origin: .zero, size: screen.frame.size)
+            let container = NSView(frame: bounds)
+            container.wantsLayer = true
+            let still = StillView(frame: bounds)
+            still.isHidden = mode == .video
+            container.addSubview(still)
+            let view = SelectionView(frame: bounds)
+            view.wantsLayer = true
+            container.addSubview(view)
             view.mode = mode
             view.onCancel = { [weak self] in self?.onCancel?() }
             view.onSelect = { [weak self] rect in
@@ -63,17 +86,46 @@ final class SelectionOverlay {
                                     width: rect.width, height: rect.height)
                 self?.onSelect?(CaptureArea(displayID: displayID, rect: rect), global)
             }
-            panel.contentView = view
+            panel.contentView = container
             panel.orderFrontRegardless()
-            panels.append(panel)
+            displays.append(Display(id: displayID, panel: panel, still: still, selection: view))
+        }
+        NSCursor.crosshair.set()
+    }
+
+    /// Shows the frozen pictures and starts accepting the mouse.
+    func freeze(_ pictures: [CGDirectDisplayID: FrozenDisplay]) {
+        for display in displays {
+            if let picture = pictures[display.id] { display.still.show(picture.image) }
+            display.panel.ignoresMouseEvents = false
         }
         NSCursor.crosshair.set()
     }
 
     func close() {
-        panels.forEach { $0.orderOut(nil) }
-        panels.removeAll()
+        displays.forEach { $0.panel.orderOut(nil) }
+        displays.removeAll()
         NSCursor.arrow.set()
+    }
+}
+
+/// The frozen picture below the selection. It has its own layer, so it is not redrawn while dragging.
+private final class StillView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let layer = CALayer()
+        layer.contentsGravity = .resize
+        self.layer = layer
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ image: CGImage) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contents = image
+        CATransaction.commit()
     }
 }
 

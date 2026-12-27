@@ -116,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var triggerKey: HotKey?
     private var escapeKey: HotKey?
     private var overlay: SelectionOverlay?
+    /// The displays as they were when the key was pressed, kept only during the selection.
+    private var frozen: [CGDirectDisplayID: FrozenDisplay] = [:]
     private var frame: RecordingFrame?
     private var recorder: Recorder?
     private var mouseMonitors: [Any] = []
@@ -218,9 +220,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let overlay = SelectionOverlay()
         overlay.onCancel = { [weak self] in self?.cancelSelection() }
         overlay.onSelect = { [weak self] area, globalRect in self?.selected(area, globalRect) }
+        // On screen before the capture starts, so that it gets excluded from the pictures.
         overlay.show()
         self.overlay = overlay
         escapeKey = HotKey(keyCode: kVK_Escape, onPress: { [weak self] in self?.cancelSelection() })
+
+        Task {
+            do {
+                let pictures = try await Capture.freezeDisplays()
+                // The selection may have been cancelled, or even started again, in the meantime.
+                guard self.overlay === overlay else { return }
+                frozen = pictures
+                overlay.freeze(pictures)
+                log.notice("Screen frozen")
+            } catch {
+                guard self.overlay === overlay else { return }
+                cancelSelection()
+                showError(error.localizedDescription)
+            }
+        }
     }
 
     private func closeOverlay() {
@@ -228,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         escapeKey = nil
         overlay?.close()
         overlay = nil
+        frozen = [:]
     }
 
     private func cancelSelection() {
@@ -238,22 +257,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func selected(_ area: CaptureArea, _ globalRect: NSRect) {
         guard case .selecting = state, let mode = overlay?.mode else { return }
+        let picture = frozen[area.displayID]
         closeOverlay()
         if mode == .video {
             startRecording(area, globalRect, voice: false)
         } else if keyHeld {
             startRecording(area, globalRect, voice: true)
         } else {
-            takeScreenshot(area)
+            takeScreenshot(area, from: picture)
         }
     }
 
-    private func takeScreenshot(_ area: CaptureArea) {
-        state = .finishing
-        Task {
-            do { try await Capture.screenshotToClipboard(area) } catch { showError(error.localizedDescription) }
-            state = .idle
-        }
+    private func takeScreenshot(_ area: CaptureArea, from picture: FrozenDisplay?) {
+        state = .idle
+        do {
+            guard let picture else {
+                throw CaptureError(message: "Display \(area.displayID) is not available for capture")
+            }
+            try Capture.screenshotToClipboard(area.rect, from: picture)
+            log.notice("Screenshot in the clipboard")
+        } catch { showError(error.localizedDescription) }
     }
 
     // MARK: Recording

@@ -14,6 +14,13 @@ struct CaptureArea {
     let rect: CGRect
 }
 
+/// A still picture of a whole display.
+struct FrozenDisplay: @unchecked Sendable {
+    let image: CGImage
+    /// Pixels per point.
+    let scale: CGFloat
+}
+
 @MainActor
 enum Capture {
     /// Apps that dim the monitor with an overlay window, which would darken every capture.
@@ -26,6 +33,10 @@ enum Capture {
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw CaptureError(message: "Display \(displayID) is not available for capture")
         }
+        return filter(for: display, in: content)
+    }
+
+    private static func filter(for display: SCDisplay, in content: SCShareableContent) -> SCContentFilter {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excluded = content.windows.filter { window in
             guard let app = window.owningApplication else { return false }
@@ -50,13 +61,36 @@ enum Capture {
         return config
     }
 
-    static func screenshotToClipboard(_ area: CaptureArea) async throws {
-        let filter = try await filter(for: area.displayID)
-        let scale = CGFloat(filter.pointPixelScale)
-        let config = configuration(for: area, scale: scale, evenPixels: false)
-        config.showsCursor = false
+    /// Pictures of all displays at this moment. Screenshots are cropped from them, so that
+    /// a popup which disappears during the selection is still captured.
+    static func freezeDisplays() async throws -> [CGDirectDisplayID: FrozenDisplay] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // All captures are started together, so that the displays show the same moment.
+        let captures = content.displays.map { display in
+            let filter = filter(for: display, in: content)
+            let scale = CGFloat(filter.pointPixelScale)
+            let area = CaptureArea(displayID: display.displayID,
+                                   rect: CGRect(x: 0, y: 0, width: display.width, height: display.height))
+            let config = configuration(for: area, scale: scale, evenPixels: false)
+            config.showsCursor = false
+            return (display.displayID, Task {
+                FrozenDisplay(image: try await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                                                configuration: config),
+                              scale: scale)
+            })
+        }
+        var frozen: [CGDirectDisplayID: FrozenDisplay] = [:]
+        for (displayID, capture) in captures { frozen[displayID] = try await capture.value }
+        return frozen
+    }
 
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    static func screenshotToClipboard(_ rect: CGRect, from frozen: FrozenDisplay) throws {
+        let scale = frozen.scale
+        let pixels = CGRect(x: rect.minX * scale, y: rect.minY * scale,
+                            width: rect.width * scale, height: rect.height * scale)
+        guard let image = frozen.image.cropping(to: pixels) else {
+            throw CaptureError(message: "Cannot crop the screenshot")
+        }
         let bitmap = NSBitmapImageRep(cgImage: image)
         bitmap.size = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
