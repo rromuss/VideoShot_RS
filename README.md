@@ -32,6 +32,7 @@ A small menu bar app. Press the key, drag over an area, paste the result into a 
 - **Cleans up after itself.** Videos are deleted 24 hours after recording.
 - **Not darkened by MonitorControl.** When [MonitorControl](https://github.com/MonitorControl/MonitorControl) dims a display with an overlay window, ordinary screenshots come out dark. VideoShot leaves that window out of the picture.
 - **Work while recording.** Clicks inside the frame go to the apps below, and the frame itself is not in the video.
+- **Updates itself.** A new version is installed while the Mac is not in use, never during a selection or a recording.
 - **Cancel** a selection with Esc, a right click or a click without dragging.
 
 ### Install
@@ -57,7 +58,8 @@ The voice mode needs a key that stays pressed while you hold it.
 - Computer sound is not recorded, and neither are external or Bluetooth microphones.
 - Video is H.264 at up to 60 frames per second, compressed while recording. The bitrate depends on the size of the area, 2 to 10 Mbit/s: up to about 45 MB per minute for an area of 2700×1700 pixels, less when little moves on the screen.
 - Videos are kept in `~/Library/Caches/VideoShot/`. To keep one, copy it elsewhere within 24 hours.
-- VideoShot makes no network connections.
+- The only network connection is to GitHub: once a day and after launch VideoShot looks for a new release. An update is installed only if it has the same Developer ID signature. Versions before 1.4.0 have to be updated by hand once.
+- Automatic updates work when the app is in `/Applications`. Builds signed with another certificate or ad hoc do not update themselves.
 
 ### Build from source
 
@@ -83,6 +85,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
 | `Sources/main.swift`    | The key and its choice, switching between modes, menu bar icon, start at login               |
 | `Sources/Overlay.swift` | Area selection on every display and the recording frame                       |
 | `Sources/Capture.swift` | ScreenCaptureKit screenshots and video, microphone choice, deleting old files |
+| `Sources/Updater.swift` | Automatic updates from GitHub Releases                                         |
 
 To leave out the overlay of another dimming app, add its bundle identifier to `dimmerBundleIDs` in `Sources/Capture.swift`.
 
@@ -113,6 +116,7 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 - **Убирает за собой.** Видео удаляются через 24 часа после записи.
 - **MonitorControl не затемняет снимки.** Когда [MonitorControl](https://github.com/MonitorControl/MonitorControl) убавляет яркость окном поверх экрана, обычные скриншоты получаются тёмными. VideoShot не берёт это окно в кадр.
 - **Во время записи можно работать.** Клики внутри рамки уходят в приложения под ней, а сама рамка в видео не попадает.
+- **Обновляется само.** Новая версия ставится, когда за Mac никто не работает, и никогда во время выделения или записи.
 - **Отменить** выделение можно клавишей Esc, правой кнопкой мыши или кликом без выделения.
 
 ### Установка
@@ -138,7 +142,8 @@ Ivan Olyanskiy, Telegram channel: [@olyanskiy_tech](https://t.me/olyanskiy_tech)
 - Звук компьютера не записывается, внешние и Bluetooth-микрофоны тоже.
 - Видео пишется в H.264, до 60 кадров в секунду, и сжимается прямо во время записи. Битрейт зависит от размера области, от 2 до 10 Мбит/с: до 45 МБ за минуту для области 2700×1700 пикселей, а если на экране мало движения, то меньше.
 - Видео лежат в `~/Library/Caches/VideoShot/`. Если запись нужна надолго, скопируй её в другое место в течение суток.
-- VideoShot не выходит в сеть.
+- В сеть VideoShot выходит только на GitHub: раз в сутки и после запуска проверяет, есть ли новая версия. Обновление ставится, только если оно подписано тем же Developer ID. Версии до 1.4.0 нужно один раз обновить вручную.
+- Автообновление работает, когда приложение лежит в `/Applications`. Сборки с другим сертификатом или подписью ad hoc сами не обновляются.
 
 ### Сборка из исходников
 
@@ -164,6 +169,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh
 | `Sources/main.swift`    | Клавиша и её выбор, переключение режимов, иконка в строке меню, автозапуск                    |
 | `Sources/Overlay.swift` | Выделение области на всех мониторах и рамка записи                                |
 | `Sources/Capture.swift` | Скриншоты и видео через ScreenCaptureKit, выбор микрофона, удаление старых файлов |
+| `Sources/Updater.swift` | Автообновление из GitHub Releases                                                 |
 
 Чтобы убрать из кадра окно другого приложения для затемнения, добавь его bundle identifier в `dimmerBundleIDs` в `Sources/Capture.swift`.
 

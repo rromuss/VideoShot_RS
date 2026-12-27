@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recorder: Recorder?
     private var mouseMonitors: [Any] = []
     private var cleanupTimer: Timer?
+    private lazy var updater = Updater(isBusy: { [weak self] in self?.isBusy ?? false })
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -149,7 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 log.error("Cannot enable start at login: \(error.localizedDescription, privacy: .public)")
             }
         }
+        updater.start()
         log.notice("Started")
+    }
+
+    private var isBusy: Bool {
+        if case .idle = state { return keyHeld }
+        return true
     }
 
     // MARK: Key choice
